@@ -1,28 +1,18 @@
-# Huellero YZ - instalador oficial y recuperacion de respaldos privados.
+# Huellero YZ - descargador para firma local, version 1.1.0.
 # No instala ni ejecuta paquetes de respaldo sin firma.
 & {
     $ErrorActionPreference = 'Stop'
     $repo = 'm4570r2/huellero-yz-cliente'
-    $official = 'https://huellero.carnesdiaz.cl/setup/instalar.ps1'
     if ($env:OS -ne 'Windows_NT' -or $PSVersionTable.PSVersion -lt [version]'5.1') { throw 'Se requiere Windows y PowerShell 5.1 o posterior.' }
-    Write-Host 'Huellero YZ | Instalacion oficial y respaldo GitHub' -ForegroundColor Cyan
-    Write-Host '1. Instalar / actualizar / reparar desde el hosting oficial'
-    Write-Host '2. Recuperar Release privada sin firma para el firmador'
-    Write-Host '0. Salir'
-    $choice = Read-Host 'Seleccione'
-    if ($choice -eq '0') { return }
-    if ($choice -eq '1') {
-        $response = Invoke-WebRequest -UseBasicParsing -Uri $official -MaximumRedirection 0 -TimeoutSec 60
-        & ([scriptblock]::Create($response.Content))
-        return
-    }
-    if ($choice -ne '2') { throw 'Opcion no valida.' }
+    Write-Host 'Huellero YZ | Descarga de paquetes para firma local 1.1.0' -ForegroundColor Cyan
+    Write-Host 'Solo descarga: no instala, no firma y no publica en el hosting.'
     $vars = @('GH_TOKEN','GITHUB_TOKEN','GH_HOST','GH_PROMPT_DISABLED')
     $saved = @{}
     foreach ($n in $vars) { $saved[$n] = [Environment]::GetEnvironmentVariable($n,'Process') }
     $oldPath = $env:Path
     $oldTls = [Net.ServicePointManager]::SecurityProtocol
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('HuelleroYZ_backup_'+[guid]::NewGuid().ToString('N'))
+    $stage = $null
     function Run-Gh([string]$Exe,[string[]]$Arguments) {
         $ErrorActionPreference = 'Continue'
         $PSNativeCommandUseErrorActionPreference = $false
@@ -56,6 +46,8 @@
         }
         if (!(Test-Auth $gh)) { Run-Gh $gh @('auth','login','--hostname','github.com','--git-protocol','https','--web') }
         if (!(Test-Auth $gh)) { throw 'Autenticacion no disponible.' }
+        $repoInfo = (Run-Gh $gh @('repo','view',$repo,'--json','nameWithOwner,isPrivate') | Out-String) | ConvertFrom-Json
+        if ($repoInfo.nameWithOwner -ine $repo -or $repoInfo.isPrivate -ne $true) { throw 'El repositorio de respaldo debe ser privado y coincidir con el configurado.' }
         $tag = (Read-Host 'Tag de Release (Enter = ultima Release estable)').Trim()
         if (!$tag) { $tag = (Run-Gh $gh @('api',"repos/$repo/releases/latest",'--jq','.tag_name') | Out-String).Trim() }
         if ($tag -notmatch '^v07\.14\.0\.9\.15-r[1-9][0-9]{0,4}$') { throw 'Tag de Release no valido.' }
@@ -76,17 +68,46 @@
         }
         $expected = (Get-Content -LiteralPath $hash -Raw).Trim()
         if ($expected -notmatch '^[A-Fa-f0-9]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'SHA256 incorrecto. No se guardara el respaldo.' }
+        # Inspect only the manifest; never extract or execute the package.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $entries = @($archive.Entries | Where-Object { $_.FullName -ceq 'public/setup/version.json' })
+            if ($entries.Count -ne 1 -or $entries[0].Length -le 0 -or $entries[0].Length -gt 1048576) { throw 'Manifiesto HOSTING_SETUP ausente o invalido.' }
+            $reader = New-Object IO.StreamReader($entries[0].Open())
+            try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            $build = [int]($tag -replace '^v07\.14\.0\.9\.15-r','')
+            if ($manifest.schema -ne 1 -or $manifest.family -cne 'huellero-yz-terminal' -or $manifest.build -ne $build -or $manifest.version -cne "07.14.0.9.15 R$build") { throw 'La version del manifiesto no coincide con la Release.' }
+            if ($manifest.PSObject.Properties.Name -contains 'firma_r14') { throw 'El paquete ya contiene una firma Ed25519. Se requiere el original sin firma.' }
+            if ($manifest.manager -cne 'gestor_r4.py' -or $manifest.package -cne "Huellero_YZ_07.14.0.9.15_R${build}_CLIENTE_WINDOWS.zip") { throw 'Paquete o gestor no compatible.' }
+            foreach ($item in @('public/setup/gestor_r4.py', ('public/setup/paquetes/'+$manifest.package))) {
+                if (@($archive.Entries | Where-Object { $_.FullName -ceq $item }).Count -ne 1) { throw ('Falta un componente: '+$item) }
+            }
+        } finally { $archive.Dispose() }
         $base = Join-Path $env:USERPROFILE 'HuelleroYZ_Respaldos_GitHub'
-        $dest = Join-Path $base ($tag+'_'+(Get-Date -Format yyyyMMdd_HHmmss_fff)+'_'+[guid]::NewGuid().ToString('N').Substring(0,8))
-        New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        Copy-Item -LiteralPath $zip,$hash -Destination $dest
-        Write-Host ('[OK] Respaldo recuperado: '+$dest) -ForegroundColor Green
-        Write-Host 'Sin firma Ed25519. No se ha instalado ni ejecutado el contenido. Utilice el firmador autorizado para preparar una publicacion.'
+        $parent = Join-Path $base $tag
+        $folder = 'firma_'+[IO.Path]::GetFileNameWithoutExtension($zip)
+        $dest = Join-Path $parent $folder
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        if (Test-Path -LiteralPath $dest) { throw ('La carpeta ya existe y no se sobrescribira: '+$dest) }
+        $stage = Join-Path $parent ('.descarga_'+[guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        Copy-Item -LiteralPath $zip,$hash -Destination $stage
+        if ((Get-FileHash -LiteralPath (Join-Path $stage 'Huellero_YZ_HOSTING_SETUP.zip') -Algorithm SHA256).Hash -ne $expected -or (Get-Content -LiteralPath (Join-Path $stage 'SHA256.txt') -Raw).Trim() -ne $expected) { throw 'Error de integridad al copiar.' }
+        [IO.Directory]::Move($stage,$dest)
+        $stage = $null
+        Write-Host ('[OK] Paquete listo para firmar: '+$dest) -ForegroundColor Green
+        Write-Host ('Version: '+$manifest.version)
+        Write-Host ('SHA256: '+$expected)
+        Write-Host 'Abra Firmador Huellero YZ > Seleccionar ZIP y elija Huellero_YZ_HOSTING_SETUP.zip.'
+        Write-Host 'Conserve SHA256.txt como referencia. Revise BASES y autorice la firma en el firmador.'
+        Write-Host 'No se instalo, firmo ni publico ningun archivo.'
         explorer.exe $dest
     } finally {
         foreach ($n in $vars) { [Environment]::SetEnvironmentVariable($n,$saved[$n],'Process') }
         $env:Path = $oldPath
         [Net.ServicePointManager]::SecurityProtocol = $oldTls
+        if ($stage -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
